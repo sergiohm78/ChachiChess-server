@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -145,6 +148,16 @@ func iniciarBD(cadena string) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS usuarios (
+	nombre TEXT PRIMARY KEY,
+	clave_hash TEXT NOT NULL,
+	token TEXT NOT NULL DEFAULT '',
+	creado TIMESTAMPTZ NOT NULL DEFAULT now()
+)`)
+	if err != nil {
+		return err
 	}
 
 	return nil
@@ -496,6 +509,9 @@ func main() {
 	})
 
 	http.HandleFunc("/estado", estadoHandler)
+	http.HandleFunc("/usuarios/registro", registroHandler)
+	http.HandleFunc("/usuarios/buscar", buscarUsuarioHandler)
+	http.HandleFunc("/usuarios/token", tokenUsuarioHandler)
 	http.HandleFunc("/game", gameHandler)
 	http.HandleFunc("/game/", gameHandler)
 
@@ -587,6 +603,235 @@ func textoResultado(g *Game, color chess.Color) string {
 		return "Victoria por abandono"
 	}
 	return g.Resultado
+}
+
+// ---------------- Usuarios ----------------
+
+type peticionUsuario struct {
+	Usuario string `json:"usuario"`
+	Clave   string `json:"clave"`
+	Nombre  string `json:"nombre"`
+	Token   string `json:"token"`
+}
+
+// limitador cuenta usos recientes para frenar abusos (registros y búsquedas).
+var limitador = struct {
+	sync.Mutex
+	m map[string][]time.Time
+}{
+	m: make(map[string][]time.Time),
+}
+
+// permitido devuelve true si la clave no ha superado "max" usos en la ventana de tiempo.
+func permitido(clave string, max int, ventana time.Duration) bool {
+	limitador.Lock()
+	defer limitador.Unlock()
+
+	ahora := time.Now()
+	recientes := []time.Time{}
+
+	for _, t := range limitador.m[clave] {
+		if ahora.Sub(t) < ventana {
+			recientes = append(recientes, t)
+		}
+	}
+
+	if len(recientes) >= max {
+		limitador.m[clave] = recientes
+		return false
+	}
+
+	limitador.m[clave] = append(recientes, ahora)
+
+	return true
+}
+
+// hashClave guarda solo un resumen de la clave secreta del móvil.
+func hashClave(clave string) string {
+	h := sha256.Sum256([]byte(clave))
+	return hex.EncodeToString(h[:])
+}
+
+// autenticar comprueba que el nombre y la clave secreta corresponden a un usuario.
+func autenticar(ctx context.Context, nombre string, clave string) bool {
+	if db == nil || nombre == "" || clave == "" {
+		return false
+	}
+
+	var hash string
+
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT clave_hash FROM usuarios WHERE nombre = $1`,
+		nombre,
+	).Scan(&hash)
+	if err != nil {
+		return false
+	}
+
+	return subtle.ConstantTimeCompare([]byte(hash), []byte(hashClave(clave))) == 1
+}
+
+// leerPeticion lee el JSON de una petición de usuarios (nombres en mayúsculas).
+func leerPeticion(w http.ResponseWriter, r *http.Request) (peticionUsuario, bool) {
+	var p peticionUsuario
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return p, false
+	}
+
+	if db == nil {
+		http.Error(w, "base de datos no disponible", http.StatusServiceUnavailable)
+		return p, false
+	}
+
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&p)
+	if err != nil {
+		http.Error(w, "petición incorrecta", http.StatusBadRequest)
+		return p, false
+	}
+
+	p.Usuario = strings.ToUpper(strings.TrimSpace(p.Usuario))
+	p.Nombre = strings.ToUpper(strings.TrimSpace(p.Nombre))
+
+	return p, true
+}
+
+// registroHandler crea un usuario nuevo con su nombre y la clave secreta del móvil.
+func registroHandler(w http.ResponseWriter, r *http.Request) {
+	p, ok := leerPeticion(w, r)
+	if !ok {
+		return
+	}
+
+	if !nombreValido(p.Nombre) {
+		http.Error(w, "nombre no válido", http.StatusBadRequest)
+		return
+	}
+
+	if len(p.Clave) < 16 || len(p.Clave) > 100 {
+		http.Error(w, "clave no válida", http.StatusBadRequest)
+		return
+	}
+
+	if !permitido("registro", 60, time.Hour) {
+		http.Error(w, "demasiados registros, inténtalo más tarde", http.StatusTooManyRequests)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	res, err := db.ExecContext(
+		ctx,
+		`INSERT INTO usuarios (nombre, clave_hash) VALUES ($1, $2) ON CONFLICT (nombre) DO NOTHING`,
+		p.Nombre,
+		hashClave(p.Clave),
+	)
+	if err != nil {
+		log.Printf("Error registrando usuario: %v", err)
+		http.Error(w, "error del servidor", http.StatusInternalServerError)
+		return
+	}
+
+	filas, _ := res.RowsAffected()
+
+	// Si el nombre ya existe, solo es válido si es el mismo usuario reintentando.
+	if filas == 0 && !autenticar(ctx, p.Nombre, p.Clave) {
+		http.Error(w, "ese nombre ya está en uso", http.StatusConflict)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"nombre": p.Nombre})
+}
+
+// buscarUsuarioHandler busca un usuario por su nombre EXACTO.
+// Nunca devuelve listas ni nombres parecidos.
+func buscarUsuarioHandler(w http.ResponseWriter, r *http.Request) {
+	p, ok := leerPeticion(w, r)
+	if !ok {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if !autenticar(ctx, p.Usuario, p.Clave) {
+		http.Error(w, "usuario no válido", http.StatusUnauthorized)
+		return
+	}
+
+	if !permitido("buscar:"+p.Usuario, 10, time.Minute) {
+		http.Error(w, "demasiadas búsquedas, espera un minuto", http.StatusTooManyRequests)
+		return
+	}
+
+	respuesta := map[string]any{
+		"encontrado": false,
+		"nombre":     "",
+		"eresTu":     false,
+	}
+
+	if nombreValido(p.Nombre) {
+		var existe bool
+
+		err := db.QueryRowContext(
+			ctx,
+			`SELECT EXISTS (SELECT 1 FROM usuarios WHERE nombre = $1)`,
+			p.Nombre,
+		).Scan(&existe)
+		if err != nil {
+			log.Printf("Error buscando usuario: %v", err)
+			http.Error(w, "error del servidor", http.StatusInternalServerError)
+			return
+		}
+
+		if existe {
+			respuesta["encontrado"] = true
+			respuesta["nombre"] = p.Nombre
+			respuesta["eresTu"] = p.Nombre == p.Usuario
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(respuesta)
+}
+
+// tokenUsuarioHandler guarda el identificador de notificaciones del móvil del usuario.
+func tokenUsuarioHandler(w http.ResponseWriter, r *http.Request) {
+	p, ok := leerPeticion(w, r)
+	if !ok {
+		return
+	}
+
+	if p.Token == "" || len(p.Token) > 4096 {
+		http.Error(w, "token no válido", http.StatusBadRequest)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if !autenticar(ctx, p.Usuario, p.Clave) {
+		http.Error(w, "usuario no válido", http.StatusUnauthorized)
+		return
+	}
+
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE usuarios SET token = $1 WHERE nombre = $2`,
+		p.Token,
+		p.Usuario,
+	)
+	if err != nil {
+		log.Printf("Error guardando token de usuario: %v", err)
+		http.Error(w, "error del servidor", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type consultaEstado struct {
