@@ -44,6 +44,10 @@ type Game struct {
 	// Identificadores de notificaciones (Firebase) de cada jugador.
 	TokenBlancas string
 	TokenNegras  string
+
+	// Nombres de usuario de los jugadores (partidas creadas por invitación).
+	NombreBlancas string
+	NombreNegras  string
 }
 
 var games = struct {
@@ -140,7 +144,7 @@ func iniciarBD(cadena string) error {
 		return err
 	}
 
-	for _, columna := range []string{"token_blancas", "token_negras"} {
+	for _, columna := range []string{"token_blancas", "token_negras", "nombre_blancas", "nombre_negras"} {
 		_, err = db.ExecContext(
 			ctx,
 			"ALTER TABLE partidas ADD COLUMN IF NOT EXISTS "+columna+" TEXT NOT NULL DEFAULT ''",
@@ -155,6 +159,21 @@ func iniciarBD(cadena string) error {
 	clave_hash TEXT NOT NULL,
 	token TEXT NOT NULL DEFAULT '',
 	creado TIMESTAMPTZ NOT NULL DEFAULT now()
+)`)
+	if err != nil {
+		return err
+	}
+
+	_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS invitaciones (
+	id BIGSERIAL PRIMARY KEY,
+	de TEXT NOT NULL,
+	para TEXT NOT NULL,
+	estado TEXT NOT NULL DEFAULT 'pendiente',
+	codigo TEXT NOT NULL DEFAULT '',
+	color_de TEXT NOT NULL DEFAULT '',
+	id_de TEXT NOT NULL DEFAULT '',
+	entregada BOOLEAN NOT NULL DEFAULT FALSE,
+	creada TIMESTAMPTZ NOT NULL DEFAULT now()
 )`)
 	if err != nil {
 		return err
@@ -178,8 +197,8 @@ func guardarPartida(g *Game) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 
 		_, err = db.ExecContext(ctx, `INSERT INTO partidas
-	(codigo, blancas, negras, movimientos, terminada, resultado, abandona, token_blancas, token_negras, actualizada)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+	(codigo, blancas, negras, movimientos, terminada, resultado, abandona, token_blancas, token_negras, nombre_blancas, nombre_negras, actualizada)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
 ON CONFLICT (codigo) DO UPDATE SET
 	blancas = EXCLUDED.blancas,
 	negras = EXCLUDED.negras,
@@ -189,6 +208,8 @@ ON CONFLICT (codigo) DO UPDATE SET
 	abandona = EXCLUDED.abandona,
 	token_blancas = EXCLUDED.token_blancas,
 	token_negras = EXCLUDED.token_negras,
+	nombre_blancas = EXCLUDED.nombre_blancas,
+	nombre_negras = EXCLUDED.nombre_negras,
 	actualizada = now()`,
 			g.Code,
 			g.Blancas,
@@ -199,6 +220,8 @@ ON CONFLICT (codigo) DO UPDATE SET
 			int(g.Abandona),
 			g.TokenBlancas,
 			g.TokenNegras,
+			g.NombreBlancas,
+			g.NombreNegras,
 		)
 
 		cancel()
@@ -269,6 +292,15 @@ func limpiarPartidas() {
 		terminadas,
 		sinJugar,
 	)
+
+	// Las invitaciones se borran a los 30 días, sea cual sea su estado.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, err := db.ExecContext(ctx, `DELETE FROM invitaciones WHERE creada < now() - interval '30 days'`)
+	if err != nil {
+		log.Printf("Error limpiando invitaciones: %v", err)
+	}
 }
 
 // hayJaque indica si el último movimiento de la lista da jaque.
@@ -358,6 +390,18 @@ func enviarAviso(g *Game, color chess.Color, texto string) {
 		return
 	}
 
+	// Título: "Partida con RIVAL" si se conoce su nombre; si no, el código.
+	titulo := "ChachiChess · " + g.Code
+	rival := g.NombreNegras
+
+	if color == chess.Black {
+		rival = g.NombreBlancas
+	}
+
+	if rival != "" {
+		titulo = "Partida con " + rival
+	}
+
 	go func(codigo string, color chess.Color, token string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -365,7 +409,7 @@ func enviarAviso(g *Game, color chess.Color, texto string) {
 		_, err := clienteFCM.Send(ctx, &messaging.Message{
 			Token: token,
 			Notification: &messaging.Notification{
-				Title: "ChachiChess · " + codigo,
+				Title: titulo,
 				Body:  texto,
 			},
 			Data: map[string]string{
@@ -408,7 +452,7 @@ func cargarPartidas() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	rows, err := db.QueryContext(ctx, `SELECT codigo, blancas, negras, movimientos, terminada, resultado, abandona, token_blancas, token_negras FROM partidas`)
+	rows, err := db.QueryContext(ctx, `SELECT codigo, blancas, negras, movimientos, terminada, resultado, abandona, token_blancas, token_negras, nombre_blancas, nombre_negras FROM partidas`)
 	if err != nil {
 		return err
 	}
@@ -417,11 +461,11 @@ func cargarPartidas() error {
 	total := 0
 
 	for rows.Next() {
-		var codigo, blancas, negras, movimientos, resultado, tokenBlancas, tokenNegras string
+		var codigo, blancas, negras, movimientos, resultado, tokenBlancas, tokenNegras, nombreBlancas, nombreNegras string
 		var terminada bool
 		var abandona int
 
-		err = rows.Scan(&codigo, &blancas, &negras, &movimientos, &terminada, &resultado, &abandona, &tokenBlancas, &tokenNegras)
+		err = rows.Scan(&codigo, &blancas, &negras, &movimientos, &terminada, &resultado, &abandona, &tokenBlancas, &tokenNegras, &nombreBlancas, &nombreNegras)
 		if err != nil {
 			return err
 		}
@@ -455,6 +499,9 @@ func cargarPartidas() error {
 
 			TokenBlancas: tokenBlancas,
 			TokenNegras:  tokenNegras,
+
+			NombreBlancas: nombreBlancas,
+			NombreNegras:  nombreNegras,
 		}
 		games.Unlock()
 
@@ -512,6 +559,10 @@ func main() {
 	http.HandleFunc("/usuarios/registro", registroHandler)
 	http.HandleFunc("/usuarios/buscar", buscarUsuarioHandler)
 	http.HandleFunc("/usuarios/token", tokenUsuarioHandler)
+	http.HandleFunc("/invitaciones/ofrecer", ofrecerHandler)
+	http.HandleFunc("/invitaciones/pendientes", pendientesHandler)
+	http.HandleFunc("/invitaciones/responder", responderHandler)
+	http.HandleFunc("/invitaciones/entregada", entregadaHandler)
 	http.HandleFunc("/game", gameHandler)
 	http.HandleFunc("/game/", gameHandler)
 
@@ -612,6 +663,8 @@ type peticionUsuario struct {
 	Clave   string `json:"clave"`
 	Nombre  string `json:"nombre"`
 	Token   string `json:"token"`
+	ID      int64  `json:"id"`
+	Aceptar bool   `json:"aceptar"`
 }
 
 // limitador cuenta usos recientes para frenar abusos (registros y búsquedas).
@@ -828,6 +881,418 @@ func tokenUsuarioHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("Error guardando token de usuario: %v", err)
 		http.Error(w, "error del servidor", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ---------------- Invitaciones ----------------
+
+// errorServidor registra un error interno y responde con un error 500.
+func errorServidor(w http.ResponseWriter, err error) {
+	log.Printf("Error del servidor: %v", err)
+	http.Error(w, "error del servidor", http.StatusInternalServerError)
+}
+
+// idAleatorio genera un identificador aleatorio de jugador para una partida.
+func idAleatorio() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+
+	return hex.EncodeToString(b)
+}
+
+// enviarPushUsuario manda una notificación al móvil de un usuario.
+// Se envía en segundo plano. Si no hay Firebase o token, no hace nada.
+func enviarPushUsuario(nombre string, titulo string, texto string, tipo string) {
+	if clienteFCM == nil || db == nil {
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		var token string
+
+		err := db.QueryRowContext(
+			ctx,
+			`SELECT token FROM usuarios WHERE nombre = $1`,
+			nombre,
+		).Scan(&token)
+		if err != nil || token == "" {
+			return
+		}
+
+		_, err = clienteFCM.Send(ctx, &messaging.Message{
+			Token: token,
+			Notification: &messaging.Notification{
+				Title: titulo,
+				Body:  texto,
+			},
+			Data: map[string]string{
+				"tipo": tipo,
+			},
+			Android: &messaging.AndroidConfig{
+				Priority: "high",
+				Notification: &messaging.AndroidNotification{
+					ChannelID:   "turnos_v2",
+					Sound:       "aviso_turno",
+					Tag:         tipo,
+					ClickAction: "com.example.chachichess.ABRIR_PARTIDA",
+				},
+			},
+		})
+		if err != nil {
+			log.Printf("Error enviando notificación a %s: %v", nombre, err)
+		}
+	}()
+}
+
+// ofrecerHandler crea una invitación de partida para otro jugador.
+func ofrecerHandler(w http.ResponseWriter, r *http.Request) {
+	p, ok := leerPeticion(w, r)
+	if !ok {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if !autenticar(ctx, p.Usuario, p.Clave) {
+		http.Error(w, "usuario no válido", http.StatusUnauthorized)
+		return
+	}
+
+	if !permitido("ofrecer:"+p.Usuario, 10, time.Hour) {
+		http.Error(w, "demasiadas invitaciones, inténtalo más tarde", http.StatusTooManyRequests)
+		return
+	}
+
+	if !nombreValido(p.Nombre) || p.Nombre == p.Usuario {
+		http.Error(w, "jugador no válido", http.StatusBadRequest)
+		return
+	}
+
+	var existe bool
+
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT EXISTS (SELECT 1 FROM usuarios WHERE nombre = $1)`,
+		p.Nombre,
+	).Scan(&existe)
+	if err != nil {
+		errorServidor(w, err)
+		return
+	}
+
+	if !existe {
+		http.Error(w, "no existe ese jugador", http.StatusNotFound)
+		return
+	}
+
+	// No se permite otra invitación si ya hay una pendiente entre los dos.
+	var yaHay bool
+
+	err = db.QueryRowContext(
+		ctx,
+		`SELECT EXISTS (SELECT 1 FROM invitaciones
+WHERE estado = 'pendiente'
+AND ((de = $1 AND para = $2) OR (de = $2 AND para = $1)))`,
+		p.Usuario,
+		p.Nombre,
+	).Scan(&yaHay)
+	if err != nil {
+		errorServidor(w, err)
+		return
+	}
+
+	if yaHay {
+		http.Error(w, "ya hay una invitación pendiente", http.StatusConflict)
+		return
+	}
+
+	var pendientes int
+
+	err = db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM invitaciones WHERE de = $1 AND estado = 'pendiente'`,
+		p.Usuario,
+	).Scan(&pendientes)
+	if err != nil {
+		errorServidor(w, err)
+		return
+	}
+
+	if pendientes >= 10 {
+		http.Error(w, "demasiadas invitaciones pendientes", http.StatusTooManyRequests)
+		return
+	}
+
+	_, err = db.ExecContext(
+		ctx,
+		`INSERT INTO invitaciones (de, para) VALUES ($1, $2)`,
+		p.Usuario,
+		p.Nombre,
+	)
+	if err != nil {
+		errorServidor(w, err)
+		return
+	}
+
+	enviarPushUsuario(p.Nombre, "ChachiChess", p.Usuario+" te ofrece una partida", "invitacion")
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+}
+
+// pendientesHandler devuelve las invitaciones recibidas pendientes y
+// las enviadas que ya han sido aceptadas y aún no se han entregado.
+func pendientesHandler(w http.ResponseWriter, r *http.Request) {
+	p, ok := leerPeticion(w, r)
+	if !ok {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if !autenticar(ctx, p.Usuario, p.Clave) {
+		http.Error(w, "usuario no válido", http.StatusUnauthorized)
+		return
+	}
+
+	recibidas := []map[string]any{}
+
+	filas, err := db.QueryContext(
+		ctx,
+		`SELECT id, de FROM invitaciones WHERE para = $1 AND estado = 'pendiente' ORDER BY id`,
+		p.Usuario,
+	)
+	if err != nil {
+		errorServidor(w, err)
+		return
+	}
+
+	for filas.Next() {
+		var id int64
+		var de string
+
+		if filas.Scan(&id, &de) == nil {
+			recibidas = append(recibidas, map[string]any{"id": id, "de": de})
+		}
+	}
+
+	filas.Close()
+
+	aceptadas := []map[string]any{}
+
+	filas2, err := db.QueryContext(
+		ctx,
+		`SELECT id, para, codigo, color_de, id_de FROM invitaciones
+WHERE de = $1 AND estado = 'aceptada' AND entregada = FALSE AND codigo <> ''
+ORDER BY id`,
+		p.Usuario,
+	)
+	if err != nil {
+		errorServidor(w, err)
+		return
+	}
+
+	for filas2.Next() {
+		var id int64
+		var para, codigo, colorDe, idDe string
+
+		if filas2.Scan(&id, &para, &codigo, &colorDe, &idDe) == nil {
+			aceptadas = append(aceptadas, map[string]any{
+				"id":        id,
+				"rival":     para,
+				"codigo":    codigo,
+				"color":     colorDe,
+				"jugadorId": idDe,
+			})
+		}
+	}
+
+	filas2.Close()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"recibidas": recibidas,
+		"aceptadas": aceptadas,
+	})
+}
+
+// responderHandler acepta o rechaza una invitación recibida.
+// Al aceptar, crea la partida y sortea los colores.
+func responderHandler(w http.ResponseWriter, r *http.Request) {
+	p, ok := leerPeticion(w, r)
+	if !ok {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	if !autenticar(ctx, p.Usuario, p.Clave) {
+		http.Error(w, "usuario no válido", http.StatusUnauthorized)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+
+	if !p.Aceptar {
+		res, err := db.ExecContext(
+			ctx,
+			`UPDATE invitaciones SET estado = 'rechazada'
+WHERE id = $1 AND para = $2 AND estado = 'pendiente'`,
+			p.ID,
+			p.Usuario,
+		)
+		if err != nil {
+			errorServidor(w, err)
+			return
+		}
+
+		filas, _ := res.RowsAffected()
+		if filas == 0 {
+			http.Error(w, "invitación no disponible", http.StatusNotFound)
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		return
+	}
+
+	// Marcar como aceptada (solo una vez) y saber quién la ofreció.
+	var de string
+
+	err := db.QueryRowContext(
+		ctx,
+		`UPDATE invitaciones SET estado = 'aceptada'
+WHERE id = $1 AND para = $2 AND estado = 'pendiente'
+RETURNING de`,
+		p.ID,
+		p.Usuario,
+	).Scan(&de)
+	if err == sql.ErrNoRows {
+		http.Error(w, "invitación no disponible", http.StatusNotFound)
+		return
+	}
+
+	if err != nil {
+		errorServidor(w, err)
+		return
+	}
+
+	// Reparto aleatorio de colores.
+	azar := make([]byte, 1)
+	_, _ = rand.Read(azar)
+
+	colorDe := chess.White
+	colorPara := chess.Black
+
+	if azar[0]&1 == 1 {
+		colorDe = chess.Black
+		colorPara = chess.White
+	}
+
+	idDe := idAleatorio()
+	idPara := idAleatorio()
+
+	var tokenDe, tokenPara string
+
+	_ = db.QueryRowContext(ctx, `SELECT token FROM usuarios WHERE nombre = $1`, de).Scan(&tokenDe)
+	_ = db.QueryRowContext(ctx, `SELECT token FROM usuarios WHERE nombre = $1`, p.Usuario).Scan(&tokenPara)
+
+	// Crear la partida con un código libre.
+	games.Lock()
+
+	codigo := ""
+
+	for intento := 0; intento < 1000; intento++ {
+		candidato := code()
+
+		if games.m[candidato] == nil {
+			codigo = candidato
+			break
+		}
+	}
+
+	if codigo == "" {
+		games.Unlock()
+		http.Error(w, "no hay códigos de partida libres", http.StatusServiceUnavailable)
+		return
+	}
+
+	g := &Game{
+		Code:    codigo,
+		Game:    chess.NewGame(),
+		Clients: make(map[*websocket.Conn]bool),
+	}
+
+	if colorDe == chess.White {
+		g.Blancas, g.NombreBlancas, g.TokenBlancas = idDe, de, tokenDe
+		g.Negras, g.NombreNegras, g.TokenNegras = idPara, p.Usuario, tokenPara
+	} else {
+		g.Negras, g.NombreNegras, g.TokenNegras = idDe, de, tokenDe
+		g.Blancas, g.NombreBlancas, g.TokenBlancas = idPara, p.Usuario, tokenPara
+	}
+
+	games.m[codigo] = g
+	games.Unlock()
+
+	g.Mu.Lock()
+	guardarPartida(g)
+	g.Mu.Unlock()
+
+	_, err = db.ExecContext(
+		ctx,
+		`UPDATE invitaciones SET codigo = $1, color_de = $2, id_de = $3 WHERE id = $4`,
+		codigo,
+		nombreColor(colorDe),
+		idDe,
+		p.ID,
+	)
+	if err != nil {
+		log.Printf("Error guardando datos de la invitación %d: %v", p.ID, err)
+	}
+
+	enviarPushUsuario(de, "ChachiChess", p.Usuario+" ha aceptado tu invitación", "aceptada")
+
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"codigo":    codigo,
+		"color":     nombreColor(colorPara),
+		"jugadorId": idPara,
+		"rival":     de,
+	})
+}
+
+// entregadaHandler marca como entregada una invitación aceptada,
+// cuando el móvil que invitó ya ha guardado la partida.
+func entregadaHandler(w http.ResponseWriter, r *http.Request) {
+	p, ok := leerPeticion(w, r)
+	if !ok {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if !autenticar(ctx, p.Usuario, p.Clave) {
+		http.Error(w, "usuario no válido", http.StatusUnauthorized)
+		return
+	}
+
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE invitaciones SET entregada = TRUE WHERE id = $1 AND de = $2`,
+		p.ID,
+		p.Usuario,
+	)
+	if err != nil {
+		errorServidor(w, err)
 		return
 	}
 
